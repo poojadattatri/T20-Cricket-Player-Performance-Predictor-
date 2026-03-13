@@ -1,0 +1,18 @@
+{
+  "loss": 49.26171580656075,
+  "bat_opp": 0.4685838686095344,
+  "bowl_opp": 0.3270584218847899,
+  "bat_perf": 33.32579364305661,
+  "bowl_perf": 15.140280229073984,
+  "bat_opp_acc": 0.7800643444061279,
+  "bowl_opp_acc": 0.8722324967384338,
+  "cond_runs_mae": 12.563518524169922,
+  "cond_balls_mae": 8.625060081481934,
+  "cond_fours_mae": 1.3763738870620728,
+  "cond_sixes_mae": 0.9287744760513306,
+  "cond_wickets_mae": 0.8257216215133667,
+  "cond_overs_mae": 0.8427470922470093,
+  "cond_runs_conceded_mae": 8.165556907653809,
+  "combined_runs_mae": 10.53157901763916,
+  "combined_wickets_mae": 0.5294346809387207
+}
