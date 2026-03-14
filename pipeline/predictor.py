@@ -17,13 +17,16 @@ import numpy as np
 import pandas as pd
 import torch
 
+from models.over_encoder import OverPerformanceModel
 from models.player_encoder import MatchContextEncoder, PlayerEncoder
 from models.prediction_heads import CricketPredictor
+from pipeline.features import build_player_history_tensor, build_target_context
+from pipeline.over_simulation import simulate_innings_with_over_model
 from training.dataset import MAX_SEQ_LEN, PERF_COLS
 
 
 def load_model(checkpoint_path: str, device: str = "cpu"):
-    """Load trained model from checkpoint."""
+    """Load trained match-level model (CricketPredictor) from checkpoint. Returns (model, vocab, norm_stats)."""
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
     vocab = checkpoint["vocab"]
     norm_stats = checkpoint["norm_stats"]
@@ -42,103 +45,37 @@ def load_model(checkpoint_path: str, device: str = "cpu"):
     return model, vocab, norm_stats
 
 
-def build_player_history_tensor(
-    player_id: str,
-    match_date: pd.Timestamp,
-    player_df: pd.DataFrame,
-    norm_stats: dict,
-    vocab: dict,
-    max_seq_len: int = MAX_SEQ_LEN,
-):
-    """Build the history sequence tensor for a single player up to match_date."""
-    history = player_df[
-        (player_df["player_id"] == player_id) & (player_df["date"] < match_date)
-    ].sort_values("date").tail(max_seq_len)
+def load_over_model(checkpoint_path: str, device: str = "cpu"):
+    """Load over-level model, history encoder, context encoder from checkpoint. Returns (over_model, history_encoder, context_encoder, vocab, norm_stats)."""
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
+    vocab = checkpoint["vocab"]
+    norm_stats = checkpoint["norm_stats"]
 
-    seq_len = len(history)
-    pad_len = max_seq_len - seq_len
+    num_venues = len(vocab["venue_to_id"]) + 1
+    num_opponents = len(vocab["opponent_to_id"]) + 1
+    num_bowlers = len(vocab.get("bowler_to_id", {}))
+    num_batters = len(vocab.get("batter_to_id", {}))
 
-    perf_features = np.zeros((max_seq_len, 10), dtype=np.float32)
-    context_ids = np.zeros((max_seq_len, 2), dtype=np.int64)
-    context_scalars = np.zeros((max_seq_len, 5), dtype=np.float32)
-
-    if seq_len > 0:
-        vals = history[
-            ["runs", "balls_faced", "fours", "sixes", "wickets", "overs_bowled",
-             "runs_conceded", "dot_balls", "did_bat", "did_bowl",
-             "toss_won", "toss_bat"]
-        ].values
-        venues = history["venue"].values
-        opponents = history["opponent"].values
-        dates = history["date"].values
-
-        for i in range(seq_len):
-            offset = pad_len + i
-            for j in range(8):
-                val = vals[i, j]
-                if np.isnan(val):
-                    perf_features[offset, j] = 0.0
-                else:
-                    col = PERF_COLS[j]
-                    perf_features[offset, j] = (val - norm_stats[col]["mean"]) / norm_stats[col]["std"]
-            perf_features[offset, 8] = float(vals[i, 8])
-            perf_features[offset, 9] = float(vals[i, 9])
-
-            context_ids[offset, 0] = vocab["venue_to_id"].get(venues[i], 0) if isinstance(venues[i], str) else 0
-            context_ids[offset, 1] = vocab["opponent_to_id"].get(opponents[i], 0)
-
-            context_scalars[offset, 0] = float(vals[i, 10]) if not np.isnan(vals[i, 10]) else 0.0
-            context_scalars[offset, 1] = float(vals[i, 11]) if not np.isnan(vals[i, 11]) else 0.0
-
-            if i > 0:
-                days_gap = (dates[i] - dates[i - 1]) / np.timedelta64(1, "D")
-                context_scalars[offset, 2] = min(days_gap / 365.0, 1.0)
-            else:
-                context_scalars[offset, 2] = 0.5
-
-            month = pd.Timestamp(dates[i]).month
-            context_scalars[offset, 3] = math.sin(2 * math.pi * month / 12)
-            context_scalars[offset, 4] = math.cos(2 * math.pi * month / 12)
-
-    mask = np.zeros(max_seq_len, dtype=np.float32)
-    mask[pad_len:] = 1.0
-
-    return (
-        torch.from_numpy(perf_features).unsqueeze(0),
-        torch.from_numpy(context_ids).unsqueeze(0),
-        torch.from_numpy(context_scalars).unsqueeze(0),
-        torch.from_numpy(mask).unsqueeze(0),
-        seq_len,
+    history_encoder = PlayerEncoder(num_venues=num_venues, num_opponents=num_opponents)
+    context_encoder = MatchContextEncoder(num_venues=num_venues, num_opponents=num_opponents)
+    global_dim = history_encoder.d_model + 64
+    over_model = OverPerformanceModel(
+        over_feature_dim=8,
+        over_d_model=64,
+        global_embed_dim=global_dim,
+        num_bowlers=num_bowlers,
+        num_batters=num_batters,
     )
 
+    history_encoder.load_state_dict(checkpoint["history_state_dict"])
+    context_encoder.load_state_dict(checkpoint["context_state_dict"])
+    over_model.load_state_dict(checkpoint["over_state_dict"])
 
-def build_target_context(
-    venue: str,
-    opponent: str,
-    toss_won: bool,
-    toss_decision: str,
-    match_date: pd.Timestamp,
-    last_match_date: pd.Timestamp | None,
-    vocab: dict,
-):
-    """Build the target match context vector."""
-    venue_id = vocab["venue_to_id"].get(venue, 0)
-    opponent_id = vocab["opponent_to_id"].get(opponent, 0)
-    batting_first = 1.0 if toss_decision == "bat" else 0.0
-    recency = 0.5
-    if last_match_date is not None:
-        recency = min((match_date - last_match_date).days / 365.0, 1.0)
+    history_encoder.to(device).eval()
+    context_encoder.to(device).eval()
+    over_model.to(device).eval()
 
-    month = match_date.month
-    ctx = np.array([
-        float(venue_id), float(opponent_id),
-        float(toss_won), float(toss_decision == "bat"),
-        batting_first, recency,
-        math.sin(2 * math.pi * month / 12),
-        math.cos(2 * math.pi * month / 12),
-    ], dtype=np.float32)
-
-    return torch.from_numpy(ctx).unsqueeze(0)
+    return over_model, history_encoder, context_encoder, vocab, norm_stats
 
 
 def predict_match(
@@ -293,6 +230,229 @@ def predict_match(
     return results
 
 
+def predict_match_over(
+    team1_players: list[dict],
+    team2_players: list[dict],
+    venue: str,
+    match_date: str,
+    toss_winner: str,
+    toss_decision: str,
+    team1_name: str,
+    team2_name: str,
+    over_model: OverPerformanceModel,
+    history_encoder: PlayerEncoder,
+    context_encoder: MatchContextEncoder,
+    match_id: str,
+    over_df: pd.DataFrame | None,
+    player_df: pd.DataFrame,
+    vocab: dict,
+    norm_stats: dict,
+    device: str = "cpu",
+    match_model: CricketPredictor | None = None,
+    inference_mode: str = "pre_match",
+    debug_player_id: str | None = None,
+    debug_all_batters: bool = False,
+):
+    """
+    Predict performance for all 22 players using the over-level model (in_play or pre_match).
+    When inference_mode="in_play", uses actual overs already played from over_df for the target match.
+    This mirrors the training setup:
+      - Use `history_encoder` + `context_encoder` to build a global embedding.
+      - Build a simple synthetic over-sequence of length `OVER_MAX_LEN` that
+        allows the model to project expected match-level outputs.
+      - Aggregate per-over outputs into match-level runs/wickets.
+    """
+    match_date_ts = pd.Timestamp(match_date)
+    results = []
+
+    all_players = [
+        (p, team1_name, team2_name) for p in team1_players
+    ] + [
+        (p, team2_name, team1_name) for p in team2_players
+    ]
+
+    for player_info, team, opponent in all_players:
+        player_id = player_info["player_id"]
+        player_name = player_info["name"]
+
+        sim = simulate_innings_with_over_model(
+            player_id=player_id,
+            player_name=player_name,
+            team=team,
+            opponent=opponent,
+            venue=venue,
+            match_date_ts=match_date_ts,
+            toss_winner=toss_winner,
+            toss_decision=toss_decision,
+            match_id=match_id,
+            over_df=over_df if inference_mode == "in_play" else None,
+            player_df=player_df,
+            norm_stats=norm_stats,
+            vocab=vocab,
+            over_model=over_model,
+            history_encoder=history_encoder,
+            context_encoder=context_encoder,
+            device=device,
+            inference_mode=inference_mode,
+            debug_log=(
+                (debug_all_batters or (debug_player_id is not None and player_id == debug_player_id))
+                and inference_mode != "in_play"  # in over-live we show formatted table instead
+            ),
+            collect_over_by_over=(inference_mode == "in_play"),
+        )
+
+        pred_runs = sim["pred_runs"]
+        pred_balls = sim["pred_balls"]
+        pred_fours = sim["pred_fours"]
+        pred_sixes = sim["pred_sixes"]
+        pred_wickets = sim["pred_wickets"]
+        pred_overs = sim["pred_overs"]
+        pred_runs_conceded = sim["pred_runs_conceded"]
+        batting_first = sim["batting_first"]
+        matches_in_history = sim["matches_in_history"]
+
+        # Opportunity probabilities:
+        # If a match-level model is provided, use its learned logits;
+        # otherwise fall back to simple priors.
+        if match_model is not None and matches_in_history > 0:
+            # Reuse history + context tensors to estimate opportunity probabilities
+            perf_seq, ctx_ids, ctx_scalars, attn_mask, _ = build_player_history_tensor(
+                player_id, match_date_ts, player_df, norm_stats, vocab
+            )
+            toss_won = toss_winner == team
+            if toss_won:
+                batting_first_for_probs = toss_decision == "bat"
+            else:
+                batting_first_for_probs = toss_decision != "bat"
+            player_hist = player_df[
+                (player_df["player_id"] == player_id) & (player_df["date"] < match_date_ts)
+            ]
+            last_date = player_hist["date"].max() if len(player_hist) > 0 else None
+            target_ctx = build_target_context(
+                venue, opponent, toss_won, toss_decision, match_date_ts, last_date, vocab
+            )
+            with torch.no_grad():
+                perf_seq_t = perf_seq.to(device)
+                ctx_ids_t = ctx_ids.to(device)
+                ctx_scalars_t = ctx_scalars.to(device)
+                attn_mask_t = attn_mask.to(device)
+                target_ctx_t = target_ctx.to(device)
+                match_outputs = match_model(perf_seq_t, ctx_ids_t, ctx_scalars_t, attn_mask_t, target_ctx_t)
+            p_bat_raw = torch.sigmoid(match_outputs["p_bat_logit"]).item()
+            p_bowl_raw = torch.sigmoid(match_outputs["p_bowl_logit"]).item()
+            p_bat = 0.5 if np.isnan(p_bat_raw) else p_bat_raw
+            p_bowl = 0.5 if np.isnan(p_bowl_raw) else p_bowl_raw
+        else:
+            p_bat = 0.75
+            p_bowl = 0.5
+
+        combined_runs = p_bat * pred_runs
+        combined_wickets = p_bowl * pred_wickets
+
+        result = {
+            "player_name": player_name,
+            "player_id": player_id,
+            "team": team,
+            "opponent": opponent,
+            "matches_in_history": matches_in_history,
+            "p_bat": round(p_bat, 3),
+            "p_bowl": round(p_bowl, 3),
+            "pred_runs_given_bat": round(pred_runs, 1),
+            "pred_balls_given_bat": round(pred_balls, 1),
+            "pred_fours_given_bat": round(pred_fours, 1),
+            "pred_sixes_given_bat": round(pred_sixes, 1),
+            "pred_sr": round(100 * pred_runs / max(pred_balls, 1), 1),
+            "pred_wickets_given_bowl": round(pred_wickets, 2),
+            "pred_overs_given_bowl": round(pred_overs, 1),
+            "pred_runs_conceded_given_bowl": round(pred_runs_conceded, 1),
+            "pred_economy": round(6 * pred_runs_conceded / max(pred_overs, 0.1), 1),
+            "expected_runs": round(combined_runs, 1),
+            "expected_wickets": round(combined_wickets, 2),
+            "batting_first": batting_first,
+        }
+        if "over_by_over" in sim:
+            result["over_by_over"] = sim["over_by_over"]
+        results.append(result)
+
+    return results
+
+
+def format_over_by_over(
+    predictions: list[dict], team1_name: str, team2_name: str
+) -> str:
+    """Format over-by-over predictions for in-play (over-live) mode."""
+    lines = []
+    lines.append("")
+    lines.append("=" * 80)
+    lines.append("OVER-BY-OVER PREDICTIONS (as match progressed)")
+    lines.append("=" * 80)
+    lines.append("")
+    lines.append("  Batting: Rows with no note = model's PREDICTED total at that over. Row with 'Actual (dismissed)' = REAL score.")
+    lines.append("  Bowling: 'Pred' = model prediction; 'Actual' = real wickets/runs conceded.")
+    lines.append("")
+
+    for team_name in [team1_name, team2_name]:
+        team_preds = [p for p in predictions if p["team"] == team_name and p.get("over_by_over")]
+        if not team_preds:
+            continue
+        batting_first = team_preds[0]["batting_first"]
+        order = "BATTING FIRST" if batting_first else "BOWLING FIRST"
+        lines.append("")
+        lines.append(f"  {team_name}  ({order})")
+        lines.append("  " + "─" * 76)
+
+        batters = [p for p in team_preds if any(e.get("role") == "bat" for e in p["over_by_over"])]
+        for p in batters:
+            entries = [e for e in p["over_by_over"] if e.get("role") == "bat"]
+            if not entries:
+                continue
+            lines.append("")
+            lines.append(f"    Batter: {p['player_name']}")
+            lines.append(f"    {'Over':>6}  {'Predicted total (player)':>24}  {'Note':<24}")
+            lines.append("    " + "─" * 58)
+            for i, e in enumerate(entries):
+                ov = e["over"]
+                is_last = i == len(entries) - 1
+                if e.get("dismissed"):
+                    val = int(round(e.get("actual_total", 0)))
+                    note = "Actual (dismissed)" if is_last else "dismissed"
+                    lines.append(f"    {ov:>6}  {val:>24d}  {note:<24}")
+                else:
+                    val = int(round(e.get("predicted_match_total", 0)))
+                    # Non-dismissed: value is predicted match total, not actual runs
+                    note = ""
+                    lines.append(f"    {ov:>6}  {val:>24d}  {note:<24}")
+            lines.append("")
+
+        bowlers = [p for p in team_preds if any(e.get("role") == "bowl" for e in p["over_by_over"])]
+        for p in bowlers:
+            entries = [e for e in p["over_by_over"] if e.get("role") == "bowl" and not e.get("actual_final")]
+            actual_entry = next(
+                (e for e in p["over_by_over"] if e.get("role") == "bowl" and e.get("actual_final")),
+                None
+            )
+            if not entries:
+                continue
+            lines.append("")
+            lines.append(f"    Bowler: {p['player_name']}")
+            lines.append(f"    {'Over':>6}  {'Pred wickets':>14}  {'Pred runs conceded':>18}")
+            lines.append("    " + "─" * 44)
+            for e in entries:
+                ov = e["over"]
+                w = int(round(e.get("predicted_wickets", 0)))
+                rc = int(round(e.get("predicted_runs_conceded", 0)))
+                lines.append(f"    {ov:>6}  {w:>14d}  {rc:>18d}")
+            if actual_entry is not None:
+                aw = int(round(actual_entry.get("actual_wickets", 0)))
+                arc = int(round(actual_entry.get("actual_runs_conceded", 0)))
+                lines.append("    " + "─" * 44)
+                lines.append(f"    {'Actual':>6}  {aw:>14d}  {arc:>18d}")
+            lines.append("")
+
+    lines.append("=" * 80)
+    return "\n".join(lines)
+
+
 def format_predictions(predictions: list[dict], team1_name: str, team2_name: str) -> str:
     """Format predictions into a readable table."""
     lines = []
@@ -316,14 +476,18 @@ def format_predictions(predictions: list[dict], team1_name: str, team2_name: str
         for p in team_preds:
             hist_str = f"({p['matches_in_history']} matches)" if p["matches_in_history"] < 10 else ""
             name_str = f"  {p['player_name']:<30s} {hist_str:<28s}"
+            runs_int = int(round(p["pred_runs_given_bat"]))
+            balls_int = int(round(p["pred_balls_given_bat"]))
+            fours_int = int(round(p["pred_fours_given_bat"]))
+            sixes_int = int(round(p["pred_sixes_given_bat"]))
             lines.append(
                 f"{name_str}"
                 f"  {p['p_bat']:.2f}"
-                f"  {p['pred_runs_given_bat']:5.1f}"
-                f"  {p['pred_balls_given_bat']:5.1f}"
+                f"  {runs_int:5d}"
+                f"  {balls_int:5d}"
                 f"  {p['pred_sr']:5.1f}"
-                f"  {p['pred_fours_given_bat']:3.1f}"
-                f"  {p['pred_sixes_given_bat']:3.1f}"
+                f"  {fours_int:3d}"
+                f"  {sixes_int:3d}"
                 f"  {p['expected_runs']:7.1f}"
             )
 
@@ -335,13 +499,16 @@ def format_predictions(predictions: list[dict], team1_name: str, team2_name: str
 
             for p in bowlers:
                 name_str = f"  {p['player_name']:<58s}"
+                wkts_int = int(round(p["pred_wickets_given_bowl"]))
+                overs_int = int(round(p["pred_overs_given_bowl"]))
+                rc_int = int(round(p["pred_runs_conceded_given_bowl"]))
                 lines.append(
                     f"{name_str}"
                     f"  {p['p_bowl']:.2f}"
-                    f"  {p['pred_wickets_given_bowl']:5.2f}"
-                    f"  {p['pred_overs_given_bowl']:5.1f}"
+                    f"  {wkts_int:5d}"
+                    f"  {overs_int:5d}"
                     f"  {p['pred_economy']:5.1f}"
-                    f"  {p['pred_runs_conceded_given_bowl']:4.1f}"
+                    f"  {rc_int:4d}"
                     f"  {p['expected_wickets']:7.2f}"
                 )
 

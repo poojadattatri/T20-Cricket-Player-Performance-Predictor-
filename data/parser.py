@@ -72,11 +72,11 @@ def parse_match_json(filepath: str) -> dict[str, Any] | None:
     players_by_team = info.get("players", {})
     registry = info.get("registry", {}).get("people", {})
 
-    player_stats = _extract_player_stats(
+    player_stats, over_stats = _extract_player_stats(
         data, match_id, date, players_by_team, registry, teams, toss
     )
 
-    return {"match_info": match_info, "player_stats": player_stats}
+    return {"match_info": match_info, "player_stats": player_stats, "over_stats": over_stats}
 
 
 def _extract_player_stats(
@@ -87,10 +87,10 @@ def _extract_player_stats(
     registry: dict,
     teams: list,
     toss: dict,
-) -> list[dict]:
-    """Extract per-player per-match stats from ball-by-ball data."""
+) -> tuple[list[dict], list[dict]]:
+    """Extract per-player per-match stats and per-over rows from ball-by-ball data. Returns (player_results, over_rows)."""
 
-    # Initialize per-player accumulators
+    # Initialize per-player accumulators (match level)
     player_data = {}
     batting_order = {}  # team -> list of batter names in order of appearance
 
@@ -127,44 +127,79 @@ def _extract_player_stats(
                 "toss_bat": int(toss.get("decision") == "bat"),
             }
 
+    # Per-over stats (over level)
+    over_rows: list[dict] = []
+
+    innings_index = -1
     for innings in data.get("innings", []):
         if innings.get("super_over"):
             continue
 
+        innings_index += 1
         batting_team = innings.get("team")
         if batting_team not in batting_order:
             continue
 
-        for over_data in innings.get("overs", []):
-            for delivery in over_data.get("deliveries", []):
+        # Determine bowling team
+        bowling_team = None
+        for tname in players_by_team:
+            if tname != batting_team:
+                bowling_team = tname
+                break
+
+        innings_runs_so_far = 0
+        innings_wickets_so_far = 0
+        overs_completed = 0
+
+        for over_number, over_data in enumerate(innings.get("overs", [])):
+            # Primary bowler and batter for this over (one bowler bowls; primary batter = first to face)
+            deliveries_list = over_data.get("deliveries", [])
+            first_d = deliveries_list[0] if deliveries_list else {}
+            primary_bowler_name = first_d.get("bowler")
+            primary_bowler_id = registry.get(primary_bowler_name, primary_bowler_name) if primary_bowler_name else None
+            primary_batter_name = first_d.get("batter")
+            primary_batter_id = registry.get(primary_batter_name, primary_batter_name) if primary_batter_name else None
+
+            # Snapshot of game state at start of over
+            over_game_state = {
+                "innings_runs_so_far": innings_runs_so_far,
+                "innings_wickets_so_far": innings_wickets_so_far,
+                "overs_completed": overs_completed,
+                "innings_index": innings_index,
+                "over_number": over_number,
+                "batting_team": batting_team,
+                "bowling_team": bowling_team,
+                "bowler_id": primary_bowler_id,
+                "batter_id": primary_batter_id,
+            }
+
+            # Per-player accumulators within this over
+            batter_over_stats: dict[tuple[str, str], dict] = {}
+            bowler_over_stats: dict[tuple[str, str], dict] = {}
+
+            for delivery in deliveries_list:
                 batter_name = delivery.get("batter")
                 bowler_name = delivery.get("bowler")
                 runs_info = delivery.get("runs", {})
                 extras_info = delivery.get("extras", {})
 
                 batter_runs = runs_info.get("batter", 0)
+                total_runs = runs_info.get("total", 0)
                 is_wide = "wides" in extras_info
                 is_noball = "noballs" in extras_info
                 is_illegal = is_wide or is_noball
 
-                # Determine bowling team
-                bowling_team = None
-                for tname in players_by_team:
-                    if tname != batting_team:
-                        bowling_team = tname
-                        break
-
                 batter_key = (batting_team, batter_name)
                 bowler_key = (bowling_team, bowler_name) if bowling_team else None
 
-                # Track batting order
+                # Track batting order (match-level)
                 if (
                     batter_key in player_data
                     and batter_name not in batting_order[batting_team]
                 ):
                     batting_order[batting_team].append(batter_name)
 
-                # Update batter stats
+                # Match-level batter stats
                 if batter_key in player_data:
                     pd_batter = player_data[batter_key]
                     pd_batter["did_bat"] = True
@@ -178,18 +213,53 @@ def _extract_player_stats(
                     elif batter_runs == 6:
                         pd_batter["sixes"] += 1
 
-                # Update bowler stats
+                # Match-level bowler stats
                 if bowler_key and bowler_key in player_data:
                     pd_bowler = player_data[bowler_key]
                     pd_bowler["did_bowl"] = True
-
-                    total_conceded = runs_info.get("total", 0)
-                    pd_bowler["runs_conceded"] += total_conceded
+                    pd_bowler["runs_conceded"] += total_runs
 
                     if not is_illegal:
                         pd_bowler["balls_bowled"] += 1
-                        if runs_info.get("total", 0) == 0:
+                        if total_runs == 0:
                             pd_bowler["dot_balls"] += 1
+
+                # Over-level batter stats
+                if batter_key in player_data:
+                    bo = batter_over_stats.setdefault(
+                        batter_key,
+                        {
+                            "runs_in_over": 0,
+                            "balls_in_over": 0,
+                            "fours_in_over": 0,
+                            "sixes_in_over": 0,
+                            "dismissed_in_over": 0,
+                        },
+                    )
+                    bo["runs_in_over"] += batter_runs
+                    if not is_illegal:
+                        bo["balls_in_over"] += 1
+                    if batter_runs == 4:
+                        bo["fours_in_over"] += 1
+                    elif batter_runs == 6:
+                        bo["sixes_in_over"] += 1
+
+                # Over-level bowler stats
+                if bowler_key and bowler_key in player_data:
+                    bo = bowler_over_stats.setdefault(
+                        bowler_key,
+                        {
+                            "runs_conceded_in_over": 0,
+                            "balls_bowled_in_over": 0,
+                            "wickets_in_over": 0,
+                            "dot_balls_in_over": 0,
+                        },
+                    )
+                    bo["runs_conceded_in_over"] += total_runs
+                    if not is_illegal:
+                        bo["balls_bowled_in_over"] += 1
+                        if total_runs == 0:
+                            bo["dot_balls_in_over"] += 1
 
                 # Wickets
                 for wicket in delivery.get("wickets", []):
@@ -203,9 +273,79 @@ def _extract_player_stats(
                     if bowler_key and bowler_key in player_data:
                         if kind in BOWLER_CREDITED_DISMISSALS:
                             player_data[bowler_key]["wickets"] += 1
+                            if bowler_key in bowler_over_stats:
+                                bowler_over_stats[bowler_key]["wickets_in_over"] += 1
 
-    # Assign batting positions
-    results = []
+                    if out_key in batter_over_stats:
+                        batter_over_stats[out_key]["dismissed_in_over"] = 1
+
+                    innings_wickets_so_far += 1
+
+                innings_runs_so_far += total_runs
+
+            # End of over: record over-level rows for batters and bowlers
+            for (team_name, player_name), stats in batter_over_stats.items():
+                player_id = player_data[(team_name, player_name)]["player_id"]
+                over_rows.append(
+                    {
+                        "match_id": match_id,
+                        "date": date,
+                        "team": team_name,
+                        "opponent": (
+                            players_by_team.get(bowling_team, [None])[0]
+                            if bowling_team
+                            else None
+                        ),
+                        "player_id": player_id,
+                        "player_name": player_name,
+                        "innings_index": innings_index,
+                        "over_number": over_number,
+                        "is_batting_over": True,
+                        "is_bowling_over": False,
+                        "runs_in_over": stats["runs_in_over"],
+                        "balls_in_over": stats["balls_in_over"],
+                        "fours_in_over": stats["fours_in_over"],
+                        "sixes_in_over": stats["sixes_in_over"],
+                        "dismissed_in_over": stats["dismissed_in_over"],
+                        "runs_conceded_in_over": np.nan,
+                        "balls_bowled_in_over": np.nan,
+                        "wickets_in_over": np.nan,
+                        "dot_balls_in_over": np.nan,
+                        **over_game_state,
+                    }
+                )
+
+            for (team_name, player_name), stats in bowler_over_stats.items():
+                player_id = player_data[(team_name, player_name)]["player_id"]
+                over_rows.append(
+                    {
+                        "match_id": match_id,
+                        "date": date,
+                        "team": team_name,
+                        "opponent": batting_team,
+                        "player_id": player_id,
+                        "player_name": player_name,
+                        "innings_index": innings_index,
+                        "over_number": over_number,
+                        "is_batting_over": False,
+                        "is_bowling_over": True,
+                        "runs_in_over": np.nan,
+                        "balls_in_over": np.nan,
+                        "fours_in_over": np.nan,
+                        "sixes_in_over": np.nan,
+                        "dismissed_in_over": 0,
+                        "runs_conceded_in_over": stats["runs_conceded_in_over"],
+                        "balls_bowled_in_over": stats["balls_bowled_in_over"],
+                        "wickets_in_over": stats["wickets_in_over"],
+                        "dot_balls_in_over": stats["dot_balls_in_over"],
+                        **over_game_state,
+                    }
+                )
+
+            overs_completed += 1
+
+    # Assign batting positions and finalise match-level stats
+    player_results = []
     for key, stats in player_data.items():
         team_name, player_name = key
         order = batting_order.get(team_name, [])
@@ -214,10 +354,8 @@ def _extract_player_stats(
         else:
             stats["batting_position"] = None
 
-        # Derived
         stats["overs_bowled"] = stats["balls_bowled"] / 6.0
 
-        # NaN-ify targets for non-participants
         if not stats["did_bat"]:
             stats["runs"] = np.nan
             stats["balls_faced"] = np.nan
@@ -233,9 +371,9 @@ def _extract_player_stats(
             stats["runs_conceded"] = np.nan
             stats["dot_balls"] = np.nan
 
-        results.append(stats)
+        player_results.append(stats)
 
-    return results
+    return player_results, over_rows
 
 
 def is_men_international_t20(filepath: str) -> bool:
@@ -252,8 +390,8 @@ def is_men_international_t20(filepath: str) -> bool:
 
 def parse_all_matches(
     json_dir: str, men_international_only: bool = True
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Parse all match JSONs and return (match_info_df, player_match_stats_df)."""
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Parse all match JSONs and return (match_info_df, player_match_stats_df, player_over_stats_df)."""
     json_files = sorted(
         [
             os.path.join(json_dir, f)
@@ -264,6 +402,7 @@ def parse_all_matches(
 
     match_rows = []
     player_rows = []
+    over_rows = []
 
     for filepath in tqdm(json_files, desc="Parsing matches"):
         if men_international_only:
@@ -290,6 +429,7 @@ def parse_all_matches(
 
         match_rows.append(result["match_info"])
         player_rows.extend(result["player_stats"])
+        over_rows.extend(result["over_stats"])
 
     match_df = pd.DataFrame(match_rows)
     match_df["date"] = pd.to_datetime(match_df["date"])
@@ -302,7 +442,14 @@ def parse_all_matches(
         drop=True
     )
 
-    return match_df, player_df
+    over_df = pd.DataFrame(over_rows)
+    if not over_df.empty:
+        over_df["date"] = pd.to_datetime(over_df["date"])
+        over_df = over_df.sort_values(
+            ["date", "match_id", "innings_index", "over_number", "team"]
+        ).reset_index(drop=True)
+
+    return match_df, player_df, over_df
 
 
 if __name__ == "__main__":
@@ -310,15 +457,19 @@ if __name__ == "__main__":
     output_dir = os.path.join(os.path.dirname(__file__), "..", "artifacts")
     os.makedirs(output_dir, exist_ok=True)
 
-    match_df, player_df = parse_all_matches(json_dir, men_international_only=True)
+    match_df, player_df, over_df = parse_all_matches(json_dir, men_international_only=True)
 
     match_df.to_parquet(os.path.join(output_dir, "match_info.parquet"), index=False)
     player_df.to_parquet(
         os.path.join(output_dir, "player_match_stats.parquet"), index=False
     )
+    over_df.to_parquet(
+        os.path.join(output_dir, "player_over_stats.parquet"), index=False
+    )
 
     print(f"Matches: {len(match_df)}")
     print(f"Player-match rows: {len(player_df)}")
+    print(f"Player-over rows: {len(over_df)}")
     print(f"Unique players: {player_df['player_id'].nunique()}")
     print(f"\nDate range: {match_df['date'].min()} to {match_df['date'].max()}")
     print(f"\ndid_bat rate: {player_df['did_bat'].mean():.3f}")

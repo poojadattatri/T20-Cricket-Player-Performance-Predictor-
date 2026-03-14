@@ -1,0 +1,27 @@
+# Virtual env
+.venv/
+venv/
+env/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Large/generated data (uncomment if you don't want to track)
+# artifacts/
+t20s_json/
+filtered.csv
+scripts/
+# *.parquet

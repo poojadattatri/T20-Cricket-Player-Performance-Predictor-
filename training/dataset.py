@@ -19,9 +19,6 @@ from torch.utils.data import Dataset
 MAX_SEQ_LEN = 20
 MIN_HISTORY = 1
 
-BAT_STAT_COLS = ["runs", "balls_faced", "fours", "sixes"]
-BOWL_STAT_COLS = ["wickets", "overs_bowled", "runs_conceded"]
-
 # Per-step features: stats (10) that go into the sequence encoder
 PERF_COLS = [
     "runs",
@@ -42,7 +39,7 @@ CONTEXT_SCALAR_DIM = len(CONTEXT_SCALAR_COLS)
 
 
 def build_vocab(player_df: pd.DataFrame):
-    """Build vocabulary mappings for categorical features."""
+    """Build vocabulary mappings for venue and opponent (1-based ids; 0 reserved for padding/unknown)."""
     venues = sorted(player_df["venue"].dropna().unique().tolist()) if "venue" in player_df.columns else []
     opponents = sorted(player_df["opponent"].dropna().unique().tolist())
 
@@ -53,7 +50,7 @@ def build_vocab(player_df: pd.DataFrame):
 
 
 def compute_norm_stats(player_df: pd.DataFrame, train_match_ids: set):
-    """Compute normalization stats from training data only."""
+    """Compute mean and std for performance columns from training data only (no test leakage)."""
     train_mask = player_df["match_id"].isin(train_match_ids)
     train_data = player_df[train_mask]
 
@@ -66,16 +63,12 @@ def compute_norm_stats(player_df: pd.DataFrame, train_match_ids: set):
     return stats
 
 
-def normalize_col(series: pd.Series, mean: float, std: float) -> pd.Series:
-    return (series - mean) / std
-
-
 def time_split(
     match_df: pd.DataFrame,
     train_frac: float = 0.70,
     val_frac: float = 0.15,
 ):
-    """Split matches by date: oldest train_frac as train, next val_frac as val, rest as test."""
+    """Split matches by date: oldest train_frac as train, next val_frac as val, rest as test. Returns (train_ids, val_ids, test_ids)."""
     sorted_matches = match_df.sort_values("date").reset_index(drop=True)
     n = len(sorted_matches)
     train_end = int(n * train_frac)
@@ -245,6 +238,11 @@ def load_and_prepare(
     artifacts_dir = Path(artifacts_dir)
     match_df = pd.read_parquet(artifacts_dir / "match_info.parquet")
     player_df = pd.read_parquet(artifacts_dir / "player_match_stats.parquet")
+
+    # Restrict to last 5 years based on match date
+    cutoff = pd.Timestamp.today() - pd.Timedelta(days=5 * 365)
+    match_df = match_df[match_df["date"] >= cutoff].reset_index(drop=True)
+    player_df = player_df[player_df["date"] >= cutoff].reset_index(drop=True)
 
     train_ids, val_ids, test_ids = time_split(match_df)
 

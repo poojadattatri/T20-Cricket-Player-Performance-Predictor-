@@ -107,7 +107,6 @@ class CricketPredictor(nn.Module):
             "p_bowl_logit": p_bowl_logit,
             "bat_pred": bat_pred,
             "bowl_pred": bowl_pred,
-            "player_embed": player_embed,
         }
 
 
@@ -129,16 +128,24 @@ def compute_loss(outputs, batch, huber_delta=10.0):
     bat_mask = batch["bat_loss_mask"]  # (B,)
     bowl_mask = batch["bowl_loss_mask"]  # (B,)
 
-    # Batting head loss
+    # Batting head loss (log-space to handle long tails)
     if bat_mask.sum() > 0:
-        bat_huber = huber(outputs["bat_pred"], batch["bat_targets"])  # (B, 4)
+        bat_pred = outputs["bat_pred"]
+        bat_targets = batch["bat_targets"]
+        bat_pred_log = torch.log1p(torch.clamp(bat_pred, min=0.0))
+        bat_targets_log = torch.log1p(torch.clamp(bat_targets, min=0.0))
+        bat_huber = huber(bat_pred_log, bat_targets_log)  # (B, 4)
         bat_huber = (bat_huber * bat_mask.unsqueeze(-1)).sum() / max(bat_mask.sum() * 4, 1)
     else:
         bat_huber = torch.tensor(0.0, device=bat_mask.device)
 
-    # Bowling head loss
+    # Bowling head loss (log-space to handle long tails)
     if bowl_mask.sum() > 0:
-        bowl_huber = huber(outputs["bowl_pred"], batch["bowl_targets"])  # (B, 3)
+        bowl_pred = outputs["bowl_pred"]
+        bowl_targets = batch["bowl_targets"]
+        bowl_pred_log = torch.log1p(torch.clamp(bowl_pred, min=0.0))
+        bowl_targets_log = torch.log1p(torch.clamp(bowl_targets, min=0.0))
+        bowl_huber = huber(bowl_pred_log, bowl_targets_log)  # (B, 3)
         bowl_huber = (bowl_huber * bowl_mask.unsqueeze(-1)).sum() / max(bowl_mask.sum() * 3, 1)
     else:
         bowl_huber = torch.tensor(0.0, device=bowl_mask.device)

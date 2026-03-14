@@ -23,16 +23,6 @@ BAT_COLS = ["runs", "balls_faced", "fours", "sixes"]
 BOWL_COLS = ["wickets", "overs_bowled", "runs_conceded"]
 
 
-def _rolling_mean(group: pd.DataFrame, col: str, window: int = WINDOW) -> pd.Series:
-    """Expanding mean of column, shifted by 1 (no leakage), windowed."""
-    return group[col].expanding(min_periods=1).mean().shift(1)
-
-
-def _rolling_opportunity_rate(group: pd.DataFrame, col: str, window: int = WINDOW) -> pd.Series:
-    """Historical P(opportunity) = fraction of past matches where did_bat/did_bowl was True."""
-    return group[col].astype(float).expanding(min_periods=1).mean().shift(1)
-
-
 def compute_rolling_baseline(player_df: pd.DataFrame, test_match_ids: set) -> pd.DataFrame:
     """
     Compute rolling-average baseline predictions for test matches.
